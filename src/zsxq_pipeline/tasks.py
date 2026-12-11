@@ -31,6 +31,7 @@ KINDS = frozenset(
 RESOURCE_LIMITS = {"browser": 1, "compute": 2, "publish": 1, "library": 1, "outbox": 1}
 # All scheduled listing scans use the same provider. Leave the browser free
 # for other work between pages rather than sleeping in a claimed worker.
+SCAN_TIMEOUT_SECONDS = 120
 TOPICS_PAGE_INTERVAL_SECONDS = 60
 TRANSIENT_SCAN_CODES = frozenset({"api_error_1059", "api_unavailable"})
 RESOURCES = {

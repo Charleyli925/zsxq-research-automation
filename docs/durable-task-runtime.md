@@ -124,12 +124,12 @@ past its failed page. Its recovery message describes resumed pagination.
 A first scan failure with `api_error_1059` or `api_unavailable` appears immediately
 in local status. An unavailable page or transport holds browser work for that
 source until retry. The first retry is due in five minutes or after a longer
-server-requested wait. A repeated failure at the same cursor, multiple affected
-scan tasks, or two further supervisor wake cycles past the effective retry
-deadline make the incident eligible for notification. The message
-includes the window dates, next page and retry status. Resolution waits for an
-in-flight warning's delivery receipt. A superseded warning produces no recovery
-message. The [November 18 rehearsal](recovery-rehearsal-2026-11-18.md) records
+server-requested wait. A second failure on the same page qualifies immediately.
+For one failure, notify after ten minutes beyond the effective retry deadline.
+An active retry gets its normal two-minute execution budget. The delivery worker
+checks the current task state before claiming a fresh warning. A transient
+failure that clears before delivery stays quiet. After a delivered warning,
+report the recovery of that stage. The [November 18 rehearsal](recovery-rehearsal-2026-11-18.md) records
 both the live read and the controlled failure sequence.
 
 `status --json` includes task counts, open incidents, contiguous discovery
