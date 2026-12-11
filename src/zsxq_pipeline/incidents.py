@@ -17,7 +17,7 @@ from .notify import (
     notification_idempotency_key,
     _source_label,
 )
-from .tasks import SCAN_TIMEOUT_SECONDS, TRANSIENT_SCAN_CODES, TaskQueue, encoded
+from .tasks import RESOURCES, SCAN_TIMEOUT_SECONDS, TRANSIENT_SCAN_CODES, TaskQueue, encoded
 
 QUIET_CODES = {
     "",
@@ -102,7 +102,7 @@ def recheck_unsent_incidents(state, now, timezone):
     db = state._connection
     stamp = int(now.timestamp())
     notices = db.execute(
-        """SELECT n.id,n.event,n.payload_json,i.details_json FROM notification_outbox n
+        """SELECT n.id,n.event,n.payload_json,i.scope,i.state FROM notification_outbox n
         JOIN incidents i ON i.scope=json_extract(n.payload_json,'$.scope_key')
         WHERE n.status IN ('queued','pending') AND n.attempt_count=0
         AND n.event IN ('incident_open','incident_reminder','incident_brief')"""
@@ -111,13 +111,14 @@ def recheck_unsent_incidents(state, now, timezone):
     for notice in notices:
         payload = json.loads(notice["payload_json"])
         code = payload.get("reason_code")
-        ids = payload.get("task_ids") or json.loads(notice["details_json"]).get("task_ids", [])
+        source, kind = notice["scope"].rsplit(":", 1)
         rows = db.execute(
-            """SELECT * FROM tasks WHERE id IN (SELECT value FROM json_each(?))
-            AND error_code=? AND state<>'succeeded' ORDER BY failure_count DESC,id""",
-            (encoded(ids), code),
+            """SELECT * FROM tasks WHERE resource=? AND kind=? AND COALESCE(NULLIF(source,''),'pipeline')=?
+            AND state IN ('queued','retry_wait','running','needs_action','quarantined','needs_reconciliation')
+            AND error_code=? ORDER BY failure_count DESC,id""",
+            (RESOURCES.get(kind), kind, source, code),
         ).fetchall()
-        if not rows or notice["event"] == "incident_brief":
+        if not rows or notice["state"] == "resolved" or notice["event"] == "incident_brief":
             db.execute(
                 """UPDATE notification_outbox SET status='superseded',error_code='superseded',
                 updated_at_epoch=?,updated_at_iso=? WHERE id=?""", (stamp, now.isoformat(), notice["id"]),
@@ -399,7 +400,6 @@ def refresh_notifications(state, config, *, now=None):
                     chat_id=config.lark.target_chat_id,
                     scope_key=scope,
                     markdown=f"## {title}\n\n{action}\n\n诊断码 {diagnostics}",
-                    task_ids=[r["id"] for r in candidates if r["error_code"] == code],
                 )
                 details.setdefault("first_notice_id", notice.id)
                 state._connection.execute(

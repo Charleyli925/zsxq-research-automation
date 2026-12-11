@@ -124,7 +124,6 @@ def enqueue_pipeline_status_notification(
     terminal: bool = False,
     requires_action: bool | None = None,
     reason_code: str = "",
-    task_ids: list[int] | None = None,
 ) -> NotificationRecord:
     """Queue one low-frequency pipeline status with a durable cohort identity.
 
@@ -141,8 +140,6 @@ def enqueue_pipeline_status_notification(
     if not normalized_identity:
         raise NotificationError("pipeline status identity is required")
     payload = _payload(chat_id=chat_id, markdown=markdown, scope_key=scope_key, terminal=terminal)
-    if task_ids:
-        payload["task_ids"] = task_ids
     if requires_action is not None:
         payload["requires_action"] = requires_action
     if reason_code:
