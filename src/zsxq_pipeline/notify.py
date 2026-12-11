@@ -37,7 +37,8 @@ PIPELINE_STATUS_EVENTS = frozenset(
         SUMMARY_STARTED_EVENT,
         SUMMARY_PROGRESS_EVENT,
         BATCH_COMPLETE_EVENT,
-        "incident_open", "incident_brief", "incident_reminder", "incident_resolved",
+        "batch_partial",
+        "incident_open", "incident_brief", "incident_reminder", "incident_resolved", "incident_recovered",
     }
 )
 _ACTIVE_NOTIFICATION_STATES = frozenset({"queued", "pending", "retry_wait", "running", "digest_pending"})
@@ -487,10 +488,13 @@ class NotificationDrainer:
 
         if int(max_items) < 1:
             raise ValueError("max_items must be positive")
+        from .incidents import recheck_unsent_incidents
+
         delivered: list[NotificationDelivery] = []
         for _ in range(int(max_items)):
             now = self.clock()
             with self.state._write_transaction():
+                recheck_unsent_incidents(self.state, now, self.digest_timezone)
                 prepare_notification_digests(self.state, self.digest_times, self.digest_timezone, now)
                 claim = self.state.claim_due_notification(
                     lease_seconds=self.lease_seconds, now=now, prioritize_errors=bool(self.digest_times),

@@ -31,6 +31,7 @@ from .tasks import (
     TaskQueue,
     TaskResult,
     RESOURCE_LIMITS,
+    SCAN_TIMEOUT_SECONDS,
     diagnostic,
     retry_seconds,
     stage_result,
@@ -49,7 +50,7 @@ STAGE_KINDS = {
 
 def task_deadline(config, kind):
     return {
-        "scan": 120,
+        "scan": SCAN_TIMEOUT_SECONDS,
         "download": 180,
         "prepare": config.codex.timeout_seconds + 660,
         "publish": max(180, config.lark.timeout_seconds * 5),
@@ -242,9 +243,6 @@ def supervise(
                 _enqueue_due_documents(state, config)
                 from .incidents import refresh_notifications
 
-                if monotonic() - notified_at >= 10:
-                    refresh_notifications(state, config)
-                    notified_at = monotonic()
                 _periodic_tasks(state, config, datetime.now(timezone.utc))
                 due = queue.due(kinds)
                 for candidate in due:
@@ -270,11 +268,15 @@ def supervise(
                             ),
                         )
                         errors.append("worker_spawn_failed")
+                refreshed = monotonic() - notified_at >= 10
+                if refreshed:
+                    refresh_notifications(state, config)
+                    notified_at = monotonic()
                 running = state._connection.execute(
                     "SELECT COUNT(*) FROM tasks WHERE state='running'"
                 ).fetchone()[0]
             children = [child for child in children if child.poll() is None]
-            if not running or spawn is not None:
+            if (not running and not refreshed) or spawn is not None:
                 break
             sleep(min(1, max(0, deadline - monotonic())))
     return {

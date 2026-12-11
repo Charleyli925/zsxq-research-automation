@@ -16,6 +16,8 @@ DIGEST_EVENT = "notification_digest"
 ERROR_EVENTS = (
     "incident_open",
     "incident_brief",
+    "batch_partial",
+    "incident_recovered",
     "download_blocked",
     "run_partial",
     "run_failed",

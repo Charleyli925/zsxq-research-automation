@@ -734,9 +734,9 @@ def test_first_failure_grace_uses_the_shared_provider_deadline(tmp_path):
             TaskResult("retry_wait", "api_error_1059", "", 300),
         )
         queue.cool_down("topics", 7200, "api_status_429")
-        refresh_notifications(state, config, now=7300)
+        refresh_notifications(state, config, now=7899)
         assert not state.list_notifications()
-        refresh_notifications(state, config, now=7600)
+        refresh_notifications(state, config, now=7900)
         assert [n.event for n in state.list_notifications()] == ["incident_open"]
 
 
@@ -781,9 +781,9 @@ def test_persistent_or_overdue_scan_failure_alerts_once_and_resets_after_recover
         if second_failure:
             fail(scan, 600)
         else:
-            refresh_notifications(state, config, now=699)
+            refresh_notifications(state, config, now=999)
             assert not state.list_notifications()
-            now = 700
+            now = 1000
         refresh_notifications(state, config, now=now)
         refresh_notifications(state, config, now=now + 1)
         (notice,) = state.list_notifications()
@@ -844,6 +844,12 @@ def test_source_auth_and_throttle_still_block_downloads_and_alert_on_first_failu
         assert {t["id"] for t in q.due()} == {other} and q.claim(download) is None
         refresh_notifications(state, config)
         assert [n.event for n in state.list_notifications()] == ["incident_open"]
+        if code == "api_status_401":
+            notice = state.list_notifications()[0]
+            assert notice.payload["requires_action"]
+            assert "需要你登录知识星球" in notice.payload["markdown"]
+            assert "Chrome for Testing" in notice.payload["markdown"]
+
 
 
 def test_positive_scan_releases_only_same_source_download_login_failures(state):
@@ -892,6 +898,8 @@ def test_incidents_dedupe_by_source_phase_and_only_resolve_after_success(tmp_pat
             )
             now += TOPICS_PAGE_INTERVAL_SECONDS
         refresh_notifications(state, config, now=now)
+        assert not state.list_notifications()
+        now += 600
         refresh_notifications(state, config, now=now + 1)
         (notice,) = state.list_notifications()
         claim = state.claim_due_notification()
@@ -1265,7 +1273,7 @@ def test_new_fault_reason_in_an_open_scope_alerts_once_and_receives_a_distinct_r
         assert escalated.idempotency_key not in {change.idempotency_key, first.idempotency_key}
 
 
-def test_confirmed_incident_that_recovers_before_delivery_sends_one_immediate_brief(tmp_path):
+def test_confirmed_incident_that_recovers_before_delivery_stays_quiet(tmp_path):
     from zsxq_pipeline.notify import NotificationDrainer
     config = config_fixture(tmp_path)
     config = replace(config, lark=replace(
@@ -1285,8 +1293,113 @@ def test_confirmed_incident_that_recovers_before_delivery_sends_one_immediate_br
         refresh_notifications(state, config, now=now)
         sink = mock.Mock()
         drainer = NotificationDrainer(state, sink, digest_times=("18:00",))
-        assert [d.event for d in drainer.drain()] == ["incident_brief"]
-        body = sink.notify_once.call_args.args[1]
-        assert "provider_down" in body and "故障已解除" in body
+        assert not drainer.drain()
+        sink.notify_once.assert_not_called()
         refresh_notifications(state, config, now=now+1)
         assert not drainer.drain()
+
+
+@pytest.mark.parametrize("outcome", ["on_time", "success", "second_failure", "hung"])
+def test_send_rechecks_late_first_scan_retry(tmp_path, outcome):
+    from zsxq_pipeline.notify import NotificationDrainer
+
+    config = config_fixture(tmp_path)
+    config = replace(config, lark=replace(
+        config.lark, notifications_enabled=True, target_chat_id="test", notification_digest_times=("18:00",)
+    ))
+    with PipelineState.open(config.runtime.database) as state:
+        state.migrate()
+        now = int(time.time())
+        queue = TaskQueue(state, clock=lambda: now)
+        tid = queue.enqueue("list", "scan", {}, source="foreign")
+        sink = mock.Mock()
+        drainer = NotificationDrainer(
+            state, sink, clock=lambda: datetime.fromtimestamp(now, timezone.utc), digest_times=("18:00",),
+        )
+        first = queue.claim(tid)
+        queue.finish(tid, first["owner_token"], TaskResult("retry_wait", "api_error_1059", "", 300))
+        now += 610  # #1039 retried about ten minutes after the failure.
+        refresh_notifications(state, config, now=now)
+        assert not state.list_notifications()
+        if outcome == "on_time":
+            retry = queue.claim(tid)
+            refresh_notifications(state, config, now=now)
+            assert not drainer.drain()
+            now += 2
+            queue.finish(tid, retry["owner_token"], TaskResult())
+            refresh_notifications(state, config, now=now)
+            assert not drainer.drain() and not state.list_notifications()
+            sink.notify_once.assert_not_called()
+            return
+        now += 290  # Delayed dispatch: warning was queued just before the retry was claimed.
+        refresh_notifications(state, config, now=now)
+        (opening,) = state.list_notifications()
+        assert opening.status == "queued"
+        retry = queue.claim(tid)
+        refresh_notifications(state, config, now=now)
+        assert not drainer.drain()
+        now += 2
+        if outcome == "hung":
+            now += 118
+        else:
+            result = TaskResult() if outcome == "success" else TaskResult("retry_wait", "api_error_1059", "", 600)
+            queue.finish(tid, retry["owner_token"], result)
+        # No supervisor refresh between the worker result and the delivery claim.
+        sent = drainer.drain()
+        if outcome == "success":
+            refresh_notifications(state, config, now=now)
+            assert not sent and not drainer.drain()
+            assert [n.status for n in state.list_notifications()] == ["superseded"]
+            sink.notify_once.assert_not_called()
+        else:
+            assert [n.event for n in sent] == ["incident_open"]
+            body = sink.notify_once.call_args.args[1]
+            assert "更新延迟" in body and "新增研报份数待确认" in body and "无需操作" in body
+            assert not drainer.drain()
+            if outcome == "second_failure":
+                now += 600
+                retry = queue.claim(tid)
+                queue.finish(tid, retry["owner_token"], TaskResult())
+                refresh_notifications(state, config, now=now)
+                assert [n.event for n in drainer.drain()] == ["incident_recovered"]
+                assert "列表扫描已完成" in sink.notify_once.call_args.args[1]
+
+
+def test_partial_batch_reports_only_missing_files_and_skips_old_settled_batches(tmp_path):
+    config = config_fixture(tmp_path)
+    config = replace(config, lark=replace(config.lark, notifications_enabled=True, target_chat_id="test"))
+    with PipelineState.open(config.runtime.database) as state:
+        state.migrate()
+
+        def batch(days_ago):
+            window = new_scan(state, config, config.sources["foreign"], NOW-timedelta(days=days_ago), NOW)
+            ok = state.upsert_document("foreign", f"ok-{window}", filename="published.pdf", source_window_id=window)
+            bad = state.upsert_document("foreign", f"bad-{window}", filename="failed.pdf", source_window_id=window)
+            for doc in (ok, bad):
+                state.import_stage_attempt(doc.id, stage="download", workflow_version="v1", state="succeeded")
+            state.import_stage_attempt(bad.id, stage="text_extract", workflow_version="v1",
+                                       state="quarantined", error_code="no_usable_text")
+            return window, ok
+
+        def publish(doc):
+            for stage in ("summary", "publish"):
+                state.import_stage_attempt(doc.id, stage=stage, workflow_version="v1", state="succeeded")
+
+        old, old_doc = batch(2)
+        publish(old_doc)
+        commit_page(state, old, [], cursor="", next_cursor="", complete=True)
+        refresh_notifications(state, config)
+        assert not state.list_notifications(event_prefix="batch_partial")
+        window, ok = batch(1)
+        refresh_notifications(state, config)
+        assert not state.list_notifications(event_prefix="batch_partial")
+        commit_page(state, window, [], cursor="", next_cursor="", complete=True)
+        refresh_notifications(state, config)
+        assert not state.list_notifications(event_prefix="batch_partial")
+        publish(ok)
+        refresh_notifications(state, config)
+        refresh_notifications(state, config)
+        (notice,) = state.list_notifications(event_prefix="batch_partial")
+        body = notice.payload["markdown"]
+        assert f"批次 #{window}" in body and "已下载 2 份" in body and "已确认发布 1 份" in body
+        assert "failed.pdf（正文识别失败）" in body and "published.pdf" not in body
