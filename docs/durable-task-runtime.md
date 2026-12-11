@@ -125,8 +125,8 @@ A first scan failure with `api_error_1059` or `api_unavailable` appears immediat
 in local status. An unavailable page or transport holds browser work for that
 source until retry. The first retry is due in five minutes or after a longer
 server-requested wait. A repeated failure at the same cursor, multiple affected
-scan tasks, or another five minutes past the effective retry deadline makes
-the incident eligible for notification. The message
+scan tasks, or two further supervisor wake cycles past the effective retry
+deadline make the incident eligible for notification. The message
 includes the window dates, next page and retry status. Resolution waits for an
 in-flight warning's delivery receipt. A superseded warning produces no recovery
 message. The [November 18 rehearsal](recovery-rehearsal-2026-11-18.md) records

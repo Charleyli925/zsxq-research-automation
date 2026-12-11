@@ -27,8 +27,10 @@ QUIET_CODES = {
     "daily_deferred",
 }
 
-# Allow one scheduler wake after the first durable five-minute retry is due.
-TOPICS_RETRY_GRACE_SECONDS = 300
+# The supervisor wakes every five minutes. Allow two full wake cycles after
+# the first retry deadline so a retry claimed on the next tick can finish
+# before a single transient page failure is reported.
+TOPICS_RETRY_GRACE_SECONDS = 900
 ACTION_STATES = {"needs_action", "quarantined", "needs_reconciliation"}
 
 

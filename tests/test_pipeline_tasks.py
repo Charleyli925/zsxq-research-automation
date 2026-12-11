@@ -734,9 +734,9 @@ def test_first_failure_grace_uses_the_shared_provider_deadline(tmp_path):
             TaskResult("retry_wait", "api_error_1059", "", 300),
         )
         queue.cool_down("topics", 7200, "api_status_429")
-        refresh_notifications(state, config, now=7300)
+        refresh_notifications(state, config, now=8199)
         assert not state.list_notifications()
-        refresh_notifications(state, config, now=7600)
+        refresh_notifications(state, config, now=8200)
         assert [n.event for n in state.list_notifications()] == ["incident_open"]
 
 
@@ -781,9 +781,9 @@ def test_persistent_or_overdue_scan_failure_alerts_once_and_resets_after_recover
         if second_failure:
             fail(scan, 600)
         else:
-            refresh_notifications(state, config, now=699)
+            refresh_notifications(state, config, now=1299)
             assert not state.list_notifications()
-            now = 700
+            now = 1300
         refresh_notifications(state, config, now=now)
         refresh_notifications(state, config, now=now + 1)
         (notice,) = state.list_notifications()
