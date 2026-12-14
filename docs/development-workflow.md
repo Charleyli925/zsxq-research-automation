@@ -39,20 +39,21 @@ Draft PR must be rebased onto a newer `main`, it uses only
 GitHub CI runs the complete suite on the Draft PR. A person reviews and merges
 only after all required checks pass.
 
-## Keep local state current and clean
+## Finish an approved merge
 
-After a PR has been merged, synchronize the local source checkout:
+Follow the repository [merge instructions](../AGENTS.md). After GitHub confirms
+the merge, run this command on the production Mac in the same session:
 
 ```bash
-python scripts/git_workflow.py sync-main
+python scripts/git_workflow.py finish-merge --pr <number>
 ```
 
-This requires a clean worktree and uses only fast-forward updates, so it does
-not overwrite local work. Runtime configuration and downloaded content remain
-Git-ignored. Any non-ignored, unrelated file is a real cleanliness failure:
-identify its owner and move it to its own workspace or intentionally exclude
-it locally only after that ownership is known.
+The command requires a clean checkout, fast-forwards main and verifies
+[deployment](deployment.md) of that exact merge. Preserve unrelated local
+work. Use a separate clean checkout if needed. If the user explicitly
+defers deployment, run `python scripts/git_workflow.py sync-main` only.
 
-The [Mac release agent](deployment.md) follows GitHub independently of this
-sync. It waits for main CI and an idle runtime and installs the exact merged
-SHA from a clean detached checkout.
+At the start of development, `begin` compares production with the main
+revision it already fetched. For diagnosis or work on an existing PR,
+run `python scripts/git_workflow.py release-status` once. A mismatch is
+advisory. Check for an explicit hold or rollback before resuming a release.

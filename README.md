@@ -44,9 +44,10 @@ attachment downloads, prepare, publish, projections and notifications into
 fenced tasks; see [the runtime contract](docs/durable-task-runtime.md) and
 [production-copy rehearsal](docs/recovery-rehearsal-2026-11-17.md).
 
-The Mac [release agent](docs/deployment.md) automatically installs a reviewed
-merge after main CI passes and the runtime goes idle. Its independent check
-works even when the local development checkout has pending edits.
+After an approved merge, run `python scripts/git_workflow.py finish-merge --pr <number>`
+on the production Mac. This [one-time deployment](docs/deployment.md) waits for
+main CI and idle workers, then verifies the active revision and scheduler.
+The pipeline has no background GitHub checks.
 
 ## Research evidence discovery
 

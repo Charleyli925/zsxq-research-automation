@@ -34,6 +34,10 @@ class InstallError(RuntimeError):
     """An install precondition failed before a safe activation boundary."""
 
 
+class RuntimeBusy(InstallError):
+    """A merge can retry once existing workers have finished."""
+
+
 def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     completed = subprocess.run(argv, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
     if check and completed.returncode != 0:
@@ -152,7 +156,7 @@ def _guarded_action(function):
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
-                    raise InstallError('pipeline writers are active; wait for idle before switching') from exc
+                    raise RuntimeBusy('pipeline writers are active; wait for idle before switching') from exc
             database = root/'state/pipeline.sqlite3'
             if getattr(args, 'config', None):
                 payload = tomllib.loads(Path(args.config).read_text())
@@ -162,7 +166,7 @@ def _guarded_action(function):
                 manifest = json.loads((root/'deployment-manifest.json').read_text())
                 database = Path(manifest.get('pipeline_database') or database)
             if _active_tasks(database):
-                raise InstallError('claimed tasks remain; let the supervisor reconcile them before switching')
+                raise RuntimeBusy('claimed tasks remain; let the supervisor reconcile them before switching')
             args._runtime_lock_held = True
             current = root/'current'
             previous = os.readlink(current) if current.is_symlink() else None
@@ -616,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _install(args) if args.command == "install" else _rollback(args)
     except InstallError as exc:
         print(f"install-pipeline-runtime: {exc}", file=sys.stderr)
-        return 2
+        return os.EX_TEMPFAIL if isinstance(exc, RuntimeBusy) else 2
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0
 

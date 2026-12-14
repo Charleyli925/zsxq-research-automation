@@ -21,35 +21,39 @@ runtime-owned entities. The config parser rejects projection paths outside the
 runtime, and `doctor` fails closed if a configured destination or database
 parent is unavailable.
 
-## Automatic updates after a reviewed merge
+## Finish a reviewed merge
 
-The approval to merge a PR to main also authorizes deployment. On an already
-installed Mac, use the production Python and enable the release agent once.
-Git and the authenticated GitHub CLI must be available to the logged-in user.
+On the production Mac, merge approval includes publishing that PR unless
+the user explicitly defers deployment. Run this once after GitHub confirms
+the merge, using Python 3.11+ and an authenticated GitHub CLI.
 
 ```bash
-python3 deploy/follow_main.py --enable --config /absolute/path/to/pipeline.toml
+python3 scripts/git_workflow.py finish-merge --pr <number>
 ```
 
-The independent user LaunchAgent `com.zsxq-research-automation.release` checks
-GitHub at login and every three minutes while the Mac is awake. It compares
-the local manifest and `current` with GitHub main, requires a merged PR and a
-successful main push run of `ci.yml` on that exact commit, and checks ancestry
-in a temporary isolated clone. A moving main restarts selection on the next
-wake. The installer rechecks the old release under its writer locks. Busy
-workers keep their leases and finish normally. The next wake retries the update.
+The command verifies the PR's merge SHA against origin/main, fast-forwards
+the clean local checkout and waits for the push CI run on that SHA. It uses
+the production Python recorded in the manifest, a clean detached clone and
+the existing guarded installer. The installer holds the writer locks through
+activation. Only a busy runtime is retried. A failed preflight, failed CI,
+manual rollback or moving main stops the release. Success requires agreement
+between the approved SHA, deployment manifest and `current`, plus a loaded
+pipeline LaunchAgent using the expected entrypoint, configuration and interval.
+A newly loaded agent may have no completed tick yet.
 
-Read `release-status.json` under the runtime root for the last check, active
-and target SHA, and state. `current` and `deployed` indicate agreement.
-`waiting_ci`, `waiting_idle` and `superseded` need no action. For `ci_failed`,
-repair or rerun the failed main checks. For `no_merged_pr` inspect branch
-history. For `error` check local GitHub access, the manifest and doctor.
-The agent never merges PRs or issues a cutover. A manual rollback leaves
-the prior manifest in place, pausing automatic updates until a reviewed
-release is explicitly installed. To disable automatic updates, while the
-agent is idle run `launchctl bootout gui/$(id -u)/com.zsxq-research-automation.release`
-and disable its next login with `launchctl disable gui/$(id -u)/com.zsxq-research-automation.release`.
-Use `launchctl enable` for the same service before enabling it again.
+The foreground wait budget for CI and busy workers defaults to 30 minutes
+(`--wait-seconds`). On timeout or interruption check the active version and
+resume with the same command. A matching release is verified without reinstalling.
+If a merge happened only on GitHub, run the command on the Mac to finish it.
+Nothing checks GitHub in the background.
+
+```bash
+python3 scripts/git_workflow.py release-status
+```
+
+This compares origin/main against the live runtime without installing anything.
+Both commands default to `~/.config/zsxq-research-automation/pipeline.toml`
+and accept `--config`. For a first installation use the steps below.
 
 ## First installation and manual recovery
 
