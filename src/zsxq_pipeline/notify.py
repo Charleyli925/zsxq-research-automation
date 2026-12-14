@@ -124,6 +124,7 @@ def enqueue_pipeline_status_notification(
     terminal: bool = False,
     requires_action: bool | None = None,
     reason_code: str = "",
+    impact: str = "",
 ) -> NotificationRecord:
     """Queue one low-frequency pipeline status with a durable cohort identity.
 
@@ -144,6 +145,8 @@ def enqueue_pipeline_status_notification(
         payload["requires_action"] = requires_action
     if reason_code:
         payload["reason_code"] = reason_code
+    if impact:
+        payload["impact"] = impact
     return state.enqueue_notification(
         notification_idempotency_key(event_name, normalized_identity),
         event=event_name,

@@ -157,6 +157,29 @@ def test_failed_doctor_does_not_switch_current_or_write_launchd(tmp_path):
     assert completed.returncode != 0
     assert not (runtime / "current").exists()
     assert not launch_agents.exists()
+    assert not list((runtime / "releases").iterdir())
+
+
+def test_release_retries_after_catalog_repair_and_checks_previous_sha(tmp_path):
+    runtime = tmp_path / "runtime"
+    release = _release(tmp_path, "follow")
+    config = _config(tmp_path, runtime)
+    route = tmp_path / "routing.toml"
+    route.write_text('openai_base_url="http://localhost/v1"\nmodel_catalog_json="catalog.json"\n')
+    config.write_text(config.read_text().replace("[codex]", f'[codex]\nrouting_config_path="{route}"'))
+    old = runtime / "releases" / ("a" * 40)
+    old.mkdir(parents=True)
+    (runtime / "current").symlink_to(old)
+    args = ["install", "--apply", "--skip-launchd", "--release-root", str(release),
+            "--runtime-root", str(runtime), "--config", str(config), "--expected-active"]
+    assert _run(*args, old.name).returncode != 0
+    assert (runtime / "current").resolve() == old
+    (tmp_path / "catalog.json").write_text('{"models":[]}')
+    assert _run(*args, "b" * 40).returncode != 0
+    assert (runtime / "current").resolve() == old
+    result = _run(*args, old.name)
+    assert result.returncode == 0, result.stderr
+    assert (runtime / "current").resolve().name == json.loads(result.stdout)["release_sha"]
 
 
 def test_business_blocked_state_does_not_fail_release_capability_doctor(tmp_path):

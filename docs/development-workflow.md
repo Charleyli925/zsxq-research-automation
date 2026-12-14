@@ -2,7 +2,7 @@
 
 Every repository modification follows a branch-to-Draft-PR workflow. The
 automation removes repetitive Git steps but deliberately preserves human
-approval for merging and releasing local runtime code.
+approval for merging. Approval of a merge to main authorizes its deployment.
 
 ## Start a change
 
@@ -53,6 +53,6 @@ Git-ignored. Any non-ignored, unrelated file is a real cleanliness failure:
 identify its owner and move it to its own workspace or intentionally exclude
 it locally only after that ownership is known.
 
-Synchronizing the source checkout is not production deployment. The local
-scheduled runtime must still be updated from a clean, detached verified
-tag/SHA through [the deployment workflow](deployment.md).
+The [Mac release agent](deployment.md) follows GitHub independently of this
+sync. It waits for main CI and an idle runtime and installs the exact merged
+SHA from a clean detached checkout.

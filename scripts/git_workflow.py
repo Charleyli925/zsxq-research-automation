@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Guarded local branch, verification, and Draft-PR workflow.
 
-The script automates repeatable Git mechanics while retaining two human gates:
-PR review/merge and release deployment.  It never stages every file blindly;
+The script automates repeatable Git mechanics and preserves human review and
+merge approval. The Mac release agent independently follows merged main.
 ``publish`` requires an explicit, exact file list.
 """
 

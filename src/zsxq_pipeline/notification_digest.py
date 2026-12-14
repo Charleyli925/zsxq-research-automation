@@ -127,7 +127,9 @@ def _body(rows, cutoff):
                 status = {True: "需人工处理", False: "自动重试中"}.get(
                     payload.get("requires_action"), "仍受阻"
                 )
-                if payload.get("reason_code"):
+                if payload.get("impact"):
+                    status = payload["impact"]
+                elif payload.get("reason_code"):
                     status += f"（{payload['reason_code']}）"
             source, _, phase = scope.rpartition(":")
             label = "研报系统" if source == "pipeline" else _source_label(source)

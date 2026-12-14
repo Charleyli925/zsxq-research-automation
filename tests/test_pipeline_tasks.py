@@ -1403,3 +1403,77 @@ def test_partial_batch_reports_only_missing_files_and_skips_old_settled_batches(
         body = notice.payload["markdown"]
         assert f"批次 #{window}" in body and "已下载 2 份" in body and "已确认发布 1 份" in body
         assert "failed.pdf（正文识别失败）" in body and "published.pdf" not in body
+
+
+def test_growing_backlog_uses_one_digest_with_live_counts_and_all_causes(tmp_path):
+    from zsxq_pipeline.notify import NotificationDrainer
+
+    config = config_fixture(tmp_path)
+    config = replace(config, lark=replace(
+        config.lark, notifications_enabled=True, target_chat_id="test", notification_digest_times=("09:00",),
+    ))
+    with PipelineState.open(config.runtime.database) as state:
+        state.migrate()
+        now = int(time.time())
+        clock = now - 2 * 86400
+        queue = TaskQueue(state, clock=lambda: clock)
+
+        def block(identity, code):
+            tid = queue.enqueue(identity, "prepare", {}, source="foreign")
+            owned = queue.claim(tid)
+            queue.finish(tid, owned["owner_token"], TaskResult("needs_action", code, "sensitive details"))
+            refresh_notifications(state, config, now=clock)
+            return tid
+
+        block("old", "no_usable_text")
+        state.complete_notification(state.claim_due_notification())
+        # Simulate a later day and use exactly 09:00 Shanghai for the next digest.
+        cutoff = datetime.now(timezone.utc).replace(hour=1, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        clock = int(cutoff.timestamp()) - 120
+        first = block("summary-1", "model_catalog_invalid")
+        alert = state.claim_due_notification()
+        assert "仍需处理 2 项（今日新增 1 项）" in alert.payload["markdown"]
+        assert "模型目录不可用" in alert.payload["markdown"]
+        state.complete_notification(alert)
+        clock += 1
+        block("summary-2", "model_catalog_invalid")
+        block("summary-3", "model_catalog_invalid")
+        assert len(state.list_notifications(event_prefix="incident_reminder")) == 1
+        sink = mock.Mock()
+        drainer = NotificationDrainer(state, sink, clock=lambda: cutoff, digest_times=("09:00",))
+        # A worker finished after the reminder was queued. Count only outstanding files.
+        with state._write_transaction():
+            state._connection.execute("UPDATE tasks SET state='succeeded', error_code='' WHERE id=?", (first,))
+        assert [result.event for result in drainer.drain()] == ["notification_digest"]
+        body = sink.notify_once.call_args.args[1]
+        assert "仍需处理 3 项（今日新增 2 项）" in body
+        assert "2 项模型目录不可用" in body and "1 项已下载但未识别出正文" in body
+        assert "sensitive details" not in body
+        refresh_notifications(state, config, now=clock + 300)
+        assert not drainer.drain()
+
+
+def test_completion_does_not_hold_a_read_snapshot_across_worker_commits(tmp_path, monkeypatch):
+    from zsxq_pipeline import incidents
+
+    config = config_fixture(tmp_path)
+    config = replace(config, lark=replace(config.lark, notifications_enabled=True, target_chat_id="test"))
+    with PipelineState.open(config.runtime.database) as state, PipelineState.open(config.runtime.database) as other:
+        state.migrate()
+        state._connection.execute("PRAGMA journal_mode=WAL").fetchall()
+        refresh_notifications(state, config)
+        for days in (1, 2):
+            window = state.register_source_window("foreign", NOW - timedelta(days=days), NOW, checkpoint_eligible=True)
+            doc = state.upsert_document("foreign", str(days), filename="test.pdf", source_window_id=window)
+            for stage in ("download", "summary", "publish"):
+                state.import_stage_attempt(doc.id, stage=stage, workflow_version="v1", state="succeeded")
+        original = incidents.window_complete_ready
+
+        def concurrent(*args):
+            ready = original(*args)
+            TaskQueue(other).set_metadata("worker_commit", args[1])
+            return ready
+
+        monkeypatch.setattr(incidents, "window_complete_ready", concurrent)
+        refresh_notifications(state, config)
+        assert len(state.list_notifications(event_prefix="batch_complete")) == 2

@@ -18,13 +18,14 @@ default workflow for every change that modifies repository files.
    runs focused local validation, stages only those files, commits, rebases
    onto the latest base when needed, pushes, and opens a Draft PR. GitHub CI
    runs the complete suite.
-4. Do not use `git add -A`, direct pushes to `main`, automatic merges, or
-   automatic production deployment. GitHub CI must pass, then a human reviews
-   and merges the PR.
+4. Do not use `git add -A`, direct pushes to `main` or automatic merges.
+   GitHub CI must pass, then a human reviews and approves the merge.
 5. After an approved merge, run `python scripts/git_workflow.py sync-main` to
-   fast-forward the local source checkout. Production uses a clean detached
-   tag/SHA checkout and is updated only after an explicit release decision and
-   an idle-runtime check.
+   fast-forward the local source checkout. The approved merge authorizes
+   production deployment. The Mac release agent follows merged main after
+   CI for that commit succeeds, using a clean detached clone and the idle
+   installer gates. Verify release-status.json, current and the deployment
+   manifest before reporting deployment. See docs/deployment.md.
 
 Analysis-only requests do not require a branch or PR. If the user explicitly
 asks not to publish, keep changes local and state that the normal publish gate

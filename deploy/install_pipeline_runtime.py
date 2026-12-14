@@ -444,13 +444,23 @@ def _install(args: argparse.Namespace) -> dict[str, Any]:
     release = runtime_root / "releases" / sha
     current = runtime_root / "current"
     previous_release = os.readlink(current) if current.is_symlink() else None
+    expected = getattr(args, "expected_active", None)
+    if expected and (not previous_release or current.resolve() != runtime_root / "releases" / expected):
+        raise InstallError("active release changed during preparation")
     if not args.apply:
         return {"planned": True, "release_sha": sha, "cutover": bool(args.cutover), "activated": False}
 
     if args.skip_launchd and args.cutover:
         raise InstallError("--skip-launchd cannot be combined with --cutover")
-    _copy_release(release_root, release)
-    doctor = _doctor(release, config, args.python)
+    # A failed preflight must not leave an incomplete releases/<sha> blocking
+    # all subsequent attempts to deploy the same reviewed revision.
+    release.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=release.parent) as staging:
+        candidate = release if release.exists() else Path(staging) / sha
+        _copy_release(release_root, candidate)
+        doctor = _doctor(candidate, config, args.python)
+        if candidate != release:
+            candidate.rename(release)
     # Both maintenance and legacy scheduler gates remain held through activation.
     if not getattr(args, '_runtime_lock_held', False) and not _runtime_lock_available(runtime_root, create=True):
         raise InstallError("unified pipeline became active during pre-activation checks")
@@ -574,6 +584,7 @@ def _parser() -> argparse.ArgumentParser:
 
     install = commands.add_parser("install", help="Copy and activate a clean detached release after doctor passes.")
     install.add_argument("--release-root", required=True)
+    install.add_argument("--expected-active", help="Check the previous release under the installation locks.")
     install.add_argument("--runtime-root", required=True)
     install.add_argument("--config", required=True)
     install.add_argument("--launch-agents-dir", default=str(Path.home() / "Library" / "LaunchAgents"))

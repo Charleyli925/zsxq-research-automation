@@ -21,7 +21,37 @@ runtime-owned entities. The config parser rejects projection paths outside the
 runtime, and `doctor` fails closed if a configured destination or database
 parent is unavailable.
 
-## Release install
+## Automatic updates after a reviewed merge
+
+The approval to merge a PR to main also authorizes deployment. On an already
+installed Mac, use the production Python and enable the release agent once.
+Git and the authenticated GitHub CLI must be available to the logged-in user.
+
+```bash
+python3 deploy/follow_main.py --enable --config /absolute/path/to/pipeline.toml
+```
+
+The independent user LaunchAgent `com.zsxq-research-automation.release` checks
+GitHub at login and every three minutes while the Mac is awake. It compares
+the local manifest and `current` with GitHub main, requires a merged PR and a
+successful main push run of `ci.yml` on that exact commit, and checks ancestry
+in a temporary isolated clone. A moving main restarts selection on the next
+wake. The installer rechecks the old release under its writer locks. Busy
+workers keep their leases and finish normally. The next wake retries the update.
+
+Read `release-status.json` under the runtime root for the last check, active
+and target SHA, and state. `current` and `deployed` indicate agreement.
+`waiting_ci`, `waiting_idle` and `superseded` need no action. For `ci_failed`,
+repair or rerun the failed main checks. For `no_merged_pr` inspect branch
+history. For `error` check local GitHub access, the manifest and doctor.
+The agent never merges PRs or issues a cutover. A manual rollback leaves
+the prior manifest in place, pausing automatic updates until a reviewed
+release is explicitly installed. To disable automatic updates, while the
+agent is idle run `launchctl bootout gui/$(id -u)/com.zsxq-research-automation.release`
+and disable its next login with `launchctl disable gui/$(id -u)/com.zsxq-research-automation.release`.
+Use `launchctl enable` for the same service before enabling it again.
+
+## First installation and manual recovery
 
 Production code must come from a clean detached reviewed SHA, never a
 developer checkout. The installer copies that release to
@@ -78,7 +108,10 @@ zsxq-pipeline run-stage --config /absolute/path/to/pipeline.toml --stage process
 zsxq-pipeline outbox drain --config /absolute/path/to/pipeline.toml
 ```
 
-`doctor` probes only configured local capabilities; it does not create a Lark
+`doctor` checks the configured model route and local catalog readability.
+Relative `model_catalog_json` values use the directory containing the routing
+TOML. Both summaries and daily digests receive the same absolute catalog path.
+Missing files fail closed. The check does not create a Lark
 document or run a summary. `tick` returns `busy` without mutating business
 state if another tick/manual stage owns the advisory lock.
 
@@ -164,8 +197,8 @@ does not restore the former cron or per-source LaunchAgents.
 ## Release acceptance for schema 5
 
 Review [the production-copy rehearsal](recovery-rehearsal-2026-11-17.md) and merge
-the Draft PR only after CI passes. Merging is not a release decision. At the
-explicit release boundary, stop new wake-ups, wait for all writers and claimed
+the Draft PR only after CI passes. For a first migration or manual cutover,
+stop new wake-ups, wait for all writers and claimed
 tasks to settle, capture fresh SQLite/config snapshots and regenerate exact
 recovery plans. Install the clean detached reviewed SHA, then verify one source
 page, one real PDF, one local summary, one publication readback, one projection

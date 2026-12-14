@@ -53,6 +53,27 @@ def test_missing_catalog_or_config_is_an_error(tmp_path):
         local_routing_arguments(tmp_path / "missing.toml")
 
 
+def test_relative_catalog_is_bound_to_config_even_with_a_shadow_file(tmp_path, monkeypatch):
+    config, catalog = route(tmp_path)
+    config.write_text(config.read_text().replace(str(catalog), catalog.name))
+    work = tmp_path / "worker"
+    work.mkdir()
+    (work / catalog.name).write_text("{}")
+    monkeypatch.chdir(work)
+    assert local_routing_arguments(config)[-1] == 'model_catalog_json=' + json.dumps(str(catalog))
+    catalog.unlink()
+    with pytest.raises(ValueError, match="model_catalog_json"):
+        local_routing_arguments(config)
+
+
+@pytest.mark.parametrize("name", ["", " ", "."])
+def test_blank_or_directory_catalog_is_rejected(tmp_path, name):
+    config, catalog = route(tmp_path)
+    config.write_text(config.read_text().replace(str(catalog), name))
+    with pytest.raises(ValueError, match="model_catalog_json"):
+        local_routing_arguments(config)
+
+
 def test_summary_uses_the_route_while_keeping_model_and_isolation(tmp_path):
     config, _ = route(tmp_path)
     provider = CodexSummaryProvider(CodexProviderConfig(
@@ -73,6 +94,7 @@ def test_daily_digest_passes_the_same_routing_override(tmp_path, monkeypatch):
     from zsxq_pipeline.daily_digest import CodexDigestModel, VERIFY_SCHEMA
 
     routing, catalog = route(tmp_path)
+    routing.write_text(routing.read_text().replace(str(catalog), catalog.name))
     pipeline = tmp_path / "pipeline.toml"
     pipeline.write_text(f'''[runtime]
 root = {json.dumps(str(tmp_path))}

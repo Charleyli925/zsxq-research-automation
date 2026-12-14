@@ -44,9 +44,9 @@ attachment downloads, prepare, publish, projections and notifications into
 fenced tasks; see [the runtime contract](docs/durable-task-runtime.md) and
 [production-copy rehearsal](docs/recovery-rehearsal-2026-11-17.md).
 
-Merging code does not install it. Production activation needs a separate
-explicit release decision and idle check; the repository no longer ships a
-second scheduler or legacy task wrapper.
+The Mac [release agent](docs/deployment.md) automatically installs a reviewed
+merge after main CI passes and the runtime goes idle. Its independent check
+works even when the local development checkout has pending edits.
 
 ## Research evidence discovery
 
@@ -90,8 +90,7 @@ with `mode=ro` and `query_only=ON`, never import these writer helpers or invoke
 schema initialization/reconciliation. FTS is candidate discovery, not evidence:
 returned paragraphs must be read and authorized from their current source.
 
-Before activation: review/merge the Draft PR, choose a release explicitly, check
-the runtime is idle, deploy that SHA, then let reconciliation complete.
+Review and merge the PR, verify the active SHA, then let reconciliation complete.
 Monitor source statuses and waiting time; a recent report date alone is not a
 coverage check. Validation on database copies does not change production indexes.
 

@@ -45,6 +45,7 @@ from .notify import (
     is_login_error,
     render_document_notice,
 )
+from .providers.local_routing import CatalogError
 from .providers.codex import (
     CodexExecutionError,
     CodexProviderConfig,
@@ -1135,7 +1136,7 @@ class DigestProcessor:
                     state,
                     claim,
                     category=category,
-                    error_code="codex_summary_failed",
+                    error_code="model_catalog_invalid" if isinstance(outcome.error, CatalogError) else "codex_summary_failed",
                     error_detail=str(outcome.error),
                 )
                 failures.append(f"summary {item['filename']}: {outcome.error}")

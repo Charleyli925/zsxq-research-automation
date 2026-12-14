@@ -16,6 +16,7 @@ from typing import Any
 from .config import ConfigError, load_pipeline_config, resolve_database
 from .daily_digest import DailyDigest, DailyDigestError
 from .lock import runtime_lock
+from .providers.local_routing import local_routing_arguments
 from .legacy_import import (
     LegacyImportError,
     apply_import_plan,
@@ -250,9 +251,15 @@ def _doctor_from_args(args: argparse.Namespace) -> dict[str, Any]:
             "cft_executable_available": source.cft_executable_path is None
             or (source.cft_executable_path.is_file() and os.access(source.cft_executable_path, os.X_OK)),
         }
+    try:
+        local_routing_arguments(config.codex.routing_config_path)
+        routing_ok = True
+    except (OSError, RuntimeError, ValueError):
+        routing_ok = False
     checks = {
         "runtime_root_exists": config.runtime.root.is_dir(),
         "codex_command_available": _command_available(config.codex.command),
+        "codex_routing_valid": routing_ok,
         "lark_command_available": _command_available(config.lark.command),
         "sources": source_checks,
         "sidecars": {
@@ -287,6 +294,7 @@ def _doctor_from_args(args: argparse.Namespace) -> dict[str, Any]:
         report["ok"]
         and checks["runtime_root_exists"]
         and checks["codex_command_available"]
+        and checks["codex_routing_valid"]
         and checks["lark_command_available"]
         and configured_sources_ok
         and sidecars_ok
