@@ -982,3 +982,23 @@ def test_publish_only_and_projection_tasks_never_call_model_or_inline_sidecars(t
     with PipelineState.open(runtime/'state/pipeline.sqlite3') as state:
         assert state._connection.execute("SELECT count(*) FROM tasks WHERE kind='projection'").fetchone()[0]==2
         assert state._connection.execute("SELECT state FROM stage_attempts WHERE stage='publish'").fetchone()[0]=='succeeded'
+
+
+def test_catalog_failure_has_an_actionable_diagnostic(tmp_path):
+    from zsxq_pipeline.providers.local_routing import CatalogError
+
+    class BrokenCatalog(FakeProvider):
+        def summarize(self, request):
+            raise CatalogError("model catalog unavailable")
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"fixture PDF")
+    processor = DigestProcessor(_config(runtime), extractor=FakeExtractor(), provider=BrokenCatalog(),
+                                publisher=FakePublisher(), notifier=FakeNotifier(), clock=lambda: NOW)
+    outcome = processor.run(ProcessRequest(batch_file=_batch(tmp_path / "batch.json", [pdf]), summary_only=True))
+    assert outcome.status == "failed"
+    with PipelineState.open(runtime / "state" / "pipeline.sqlite3") as state:
+        row = state._connection.execute("SELECT state,error_code FROM stage_attempts WHERE stage='summary'").fetchone()
+        assert tuple(row) == ("blocked_release", "model_catalog_invalid")

@@ -21,7 +21,41 @@ runtime-owned entities. The config parser rejects projection paths outside the
 runtime, and `doctor` fails closed if a configured destination or database
 parent is unavailable.
 
-## Release install
+## Finish a reviewed merge
+
+On the production Mac, merge approval includes publishing that PR unless
+the user explicitly defers deployment. Run this once after GitHub confirms
+the merge, using Python 3.11+ and an authenticated GitHub CLI.
+
+```bash
+python3 scripts/git_workflow.py finish-merge --pr <number>
+```
+
+The command verifies the PR's merge SHA against origin/main, fast-forwards
+the clean local checkout and waits for the push CI run on that SHA. It uses
+the production Python recorded in the manifest, a clean detached clone and
+the existing guarded installer. The installer holds the writer locks through
+activation. Only a busy runtime is retried. A failed preflight, failed CI,
+manual rollback or moving main stops the release. Success requires agreement
+between the approved SHA, deployment manifest and `current`, plus a loaded
+pipeline LaunchAgent using the expected entrypoint, configuration and interval.
+A newly loaded agent may have no completed tick yet.
+
+The foreground wait budget for CI and busy workers defaults to 30 minutes
+(`--wait-seconds`). On timeout or interruption check the active version and
+resume with the same command. A matching release is verified without reinstalling.
+If a merge happened only on GitHub, run the command on the Mac to finish it.
+Nothing checks GitHub in the background.
+
+```bash
+python3 scripts/git_workflow.py release-status
+```
+
+This compares origin/main against the live runtime without installing anything.
+Both commands default to `~/.config/zsxq-research-automation/pipeline.toml`
+and accept `--config`. For a first installation use the steps below.
+
+## First installation and manual recovery
 
 Production code must come from a clean detached reviewed SHA, never a
 developer checkout. The installer copies that release to
@@ -78,7 +112,10 @@ zsxq-pipeline run-stage --config /absolute/path/to/pipeline.toml --stage process
 zsxq-pipeline outbox drain --config /absolute/path/to/pipeline.toml
 ```
 
-`doctor` probes only configured local capabilities; it does not create a Lark
+`doctor` checks the configured model route and local catalog readability.
+Relative `model_catalog_json` values use the directory containing the routing
+TOML. Both summaries and daily digests receive the same absolute catalog path.
+Missing files fail closed. The check does not create a Lark
 document or run a summary. `tick` returns `busy` without mutating business
 state if another tick/manual stage owns the advisory lock.
 
@@ -164,8 +201,8 @@ does not restore the former cron or per-source LaunchAgents.
 ## Release acceptance for schema 5
 
 Review [the production-copy rehearsal](recovery-rehearsal-2026-11-17.md) and merge
-the Draft PR only after CI passes. Merging is not a release decision. At the
-explicit release boundary, stop new wake-ups, wait for all writers and claimed
+the Draft PR only after CI passes. For a first migration or manual cutover,
+stop new wake-ups, wait for all writers and claimed
 tasks to settle, capture fresh SQLite/config snapshots and regenerate exact
 recovery plans. Install the clean detached reviewed SHA, then verify one source
 page, one real PDF, one local summary, one publication readback, one projection

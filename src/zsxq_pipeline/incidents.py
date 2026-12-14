@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
@@ -33,6 +33,45 @@ QUIET_CODES = {
 TOPICS_RETRY_GRACE_SECONDS = 10 * 60
 ACTION_STATES = {"needs_action", "quarantined", "needs_reconciliation"}
 LOGIN_CODES = {"need_reauth", "api_status_401", "api_error_401"}
+REPORT_PHASES = {"prepare", "publish", "download"}
+REASONS = {
+    "model_catalog_invalid": "模型目录不可用，请修复配置后补跑摘要，无需重下 PDF",
+    "codex_summary_failed": "摘要生成失败，请核对正文和模型返回后补跑",
+    "no_usable_text": "已下载但未识别出正文，请核对原件",
+    "staging_collision": "下载暂存文件冲突，请核对附件后恢复",
+    "download_receipt_invalid": "下载结果校验失败，请核对文件格式",
+    "lark_publish_failed": "飞书发布未确认，请先核对线上文档",
+}
+
+
+def _report_impact(rows, stamp, timezone):
+    """Summarize current tasks without leaking CLI output, file paths or credentials."""
+    local = datetime.fromtimestamp(stamp, ZoneInfo(timezone))
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    blocked = Counter()
+    today = retrying = running = 0
+    for row in rows:
+        code = row["error_code"]
+        if row["state"] in ACTION_STATES or _needs_login(row):
+            if code == "codex_summary_failed" and "routing model_catalog_json" in (row["error_detail"] or ""):
+                code = "model_catalog_invalid"  # Pre-upgrade receipts.
+            blocked[code] += 1
+            today += (row["finished_at_epoch"] or row["updated_at_epoch"]) >= midnight
+        elif row["state"] == "retry_wait":
+            retrying += 1
+        else:
+            running += 1
+    parts = []
+    if blocked:
+        parts.append(f"仍需处理 {blocked.total()} 项（今日新增 {today} 项）")
+        for code, count in sorted(blocked.items(), key=lambda pair: (-pair[1], pair[0])):
+            reason = "请在专用浏览器中登录知识星球" if code in LOGIN_CODES else REASONS.get(code, f"待核对（{code}）")
+            parts.append(f"{count} 项{reason}")
+    if retrying:
+        parts.append(f"{retrying} 项自动重试中，无需操作")
+    if running:
+        parts.append(f"{running} 项已重新调度")
+    return "。".join(parts) + "。"
 
 
 def _needs_login(task):
@@ -118,6 +157,20 @@ def recheck_unsent_incidents(state, now, timezone):
             AND error_code=? ORDER BY failure_count DESC,id""",
             (RESOURCES.get(kind), kind, source, code),
         ).fetchall()
+        if kind in REPORT_PHASES and notice["state"] == "open" and notice["event"] != "incident_brief":
+            current = [r for r in db.execute(
+                """SELECT * FROM tasks WHERE kind=? AND source=? AND state<>'succeeded'""", (kind, source)
+            ) if r["error_code"] not in QUIET_CODES]
+            if current and (rows or notice["event"] == "incident_reminder"):
+                impact = _report_impact(current, stamp, timezone)
+                title = payload["markdown"].split("\n", 1)[0]
+                diagnostics = "、".join(f"`{c}`" for c in sorted({r["error_code"] for r in current}))
+                db.execute(
+                    """UPDATE notification_outbox SET payload_json=json_set(payload_json,
+                    '$.impact',?,'$.markdown',?) WHERE id=?""",
+                    (impact, f"{title}\n\n{impact}\n\n诊断码 {diagnostics}", notice["id"]),
+                )
+                continue
         if not rows or notice["state"] == "resolved" or notice["event"] == "incident_brief":
             db.execute(
                 """UPDATE notification_outbox SET status='superseded',error_code='superseded',
@@ -305,6 +358,7 @@ def refresh_notifications(state, config, *, now=None):
             for row in state._connection.execute("SELECT * FROM incidents")
         }
         for scope, rows in faults.items():
+            source, kind = scope.rsplit(":", 1)
             prior = existing.get(scope)
             fresh = not prior or prior["state"] == "resolved"
             generation = (
@@ -327,6 +381,19 @@ def refresh_notifications(state, config, *, now=None):
             known_manual = set(details.setdefault("alerted_manual_codes", sorted(manual_codes & known)))
             new_reasons = (codes - known) | (manual_codes - known_manual)
             changed = digest_enabled and bool(notified and new_reasons)
+            manual_ids = {r["id"] for r in reportable if r["state"] in ACTION_STATES}
+            # More files with an already reported fault belong in the next
+            # digest. One parked row suffices, as counts refresh at claim time.
+            growth = (
+                digest_enabled and kind in REPORT_PHASES and notified and not changed
+                and bool(manual_ids.difference(details.get("manual_ids", details.get("task_ids", ()))))
+                and not state._connection.execute(
+                    """SELECT 1 FROM notification_outbox WHERE event='incident_reminder'
+                    AND json_extract(payload_json,'$.scope_key')=? AND status IN ('queued','pending') LIMIT 1""",
+                    (scope,),
+                ).fetchone()
+            )
+            details["manual_ids"] = sorted(manual_ids)
             candidates = [r for r in reportable if r["error_code"] in new_reasons] if changed else reportable
             manual = next((r for r in candidates if r["state"] in ACTION_STATES or _needs_login(r)), None)
             primary = manual or (candidates or rows)[0]
@@ -355,39 +422,42 @@ def refresh_notifications(state, config, *, now=None):
                     encoded(details),
                 ),
             )
-            if enabled and reportable and (not notified or changed or now - notified >= reminder_seconds):
+            if enabled and reportable and (not notified or changed or growth or now - notified >= reminder_seconds):
                 event = (
                     "incident_open" if fresh or not notified or changed else "incident_reminder"
                 )
-                if digest_enabled and event == "incident_reminder" and state._connection.execute(
+                if digest_enabled and event == "incident_reminder" and not growth and state._connection.execute(
                     """SELECT 1 FROM notification_outbox WHERE event='incident_open'
                     AND json_extract(payload_json,'$.scope_key')=?
                     AND status IN ('queued','pending','retry_wait','running','digest_pending') LIMIT 1""",
                     (scope,),
                 ).fetchone():
                     continue
-                source, kind = scope.rsplit(":", 1)
                 label = _source_label(source) if source != "pipeline" else "研报系统"
                 phase = PHASE_LABELS.get(kind, kind)
                 title = f"{label} · {phase}需要处理" if manual else f"{label} · {phase}延迟"
                 action = f"受影响任务 {len(affected)} 项。" + (
                     "请核对异常任务后重试。" if manual else "系统将自动重试，无需操作。"
                 )
+                impact = ""
+                if kind in REPORT_PHASES:
+                    impact = action = _report_impact(reportable, now, config.schedule.timezone)
                 if _needs_login(primary):
                     title = f"{label} · 需要你登录知识星球"
                     action = f"{phase}正在等待登录。请在任务专用的 Chrome for Testing 中打开知识星球并登录，系统将在后续调度中继续。"
-                elif kind == "prepare" and code == "no_usable_text":
+                elif kind == "prepare" and code in {"no_usable_text", "model_catalog_invalid", "codex_summary_failed"}:
                     title = f"{label} · 部分研报缺少摘要"
-                    action = "PDF 已下载。正文提取和文字识别均未得到可用正文，受影响的文件无法生成摘要。请在批次清单中核对原件。"
                 elif kind == "scan" and code in TRANSIENT_SCAN_CODES and not manual:
                     title = f"{label}更新延迟"
                     action = _scan_delay_message(state, config.schedule.timezone, primary, now, topics_due)
-                _retire_scope(state, scope, now, keep_open=changed)
+                _retire_scope(state, scope, now, keep_open=changed or growth)
                 visible_codes = [code, *sorted(codes - {code})] if digest_enabled else [code]
                 diagnostics = "、".join(f"`{reason}`" for reason in visible_codes)
                 details["alerted_codes"] = sorted(known | set(visible_codes))
                 details["alerted_manual_codes"] = sorted(known_manual | manual_codes.intersection(visible_codes))
                 identity = f"{scope}:{generation}:{now // reminder_seconds}"
+                if growth:
+                    identity = f"{scope}:{generation}:growth:{now}"
                 if changed:
                     signature = encoded([details["alerted_codes"], details["alerted_manual_codes"]])
                     identity = f"{scope}:{generation}:change:{signature}"
@@ -396,6 +466,7 @@ def refresh_notifications(state, config, *, now=None):
                     event=event,
                     requires_action=bool(manual),
                     reason_code=code,
+                    impact=impact,
                     identity=identity,
                     chat_id=config.lark.target_chat_id,
                     scope_key=scope,
@@ -461,7 +532,10 @@ def refresh_notifications(state, config, *, now=None):
     partial_baseline = queue.metadata("partial_batch_notification_baseline")
     initialize_partial = partial_baseline is None
     partial_baseline = set(partial_baseline or ())
-    for row in state._connection.execute("SELECT id FROM source_windows"):
+    # Exhaust the read cursor before opening any write transactions. A worker
+    # commit between windows would otherwise invalidate our WAL read snapshot.
+    windows = state._connection.execute("SELECT id FROM source_windows").fetchall()
+    for row in windows:
         if row["id"] in baseline or row["id"] <= legacy_ceiling:
             continue
         scope = f"source-window:{row['id']}"
@@ -476,7 +550,8 @@ def refresh_notifications(state, config, *, now=None):
                     partial_baseline.add(row["id"])
                 elif files:
                     _queue_partial_batch(state, config, row["id"], progress, files)
-        if window_complete_ready(state, row["id"], progress):
+        if (not state.get_notification(notification_idempotency_key("batch_complete", scope))
+                and window_complete_ready(state, row["id"], progress)):
             enqueue_pipeline_status_notification(
                 state,
                 event="batch_complete",

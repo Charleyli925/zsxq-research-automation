@@ -34,6 +34,10 @@ class InstallError(RuntimeError):
     """An install precondition failed before a safe activation boundary."""
 
 
+class RuntimeBusy(InstallError):
+    """A merge can retry once existing workers have finished."""
+
+
 def _run(argv: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     completed = subprocess.run(argv, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=False)
     if check and completed.returncode != 0:
@@ -152,7 +156,7 @@ def _guarded_action(function):
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
-                    raise InstallError('pipeline writers are active; wait for idle before switching') from exc
+                    raise RuntimeBusy('pipeline writers are active; wait for idle before switching') from exc
             database = root/'state/pipeline.sqlite3'
             if getattr(args, 'config', None):
                 payload = tomllib.loads(Path(args.config).read_text())
@@ -162,7 +166,7 @@ def _guarded_action(function):
                 manifest = json.loads((root/'deployment-manifest.json').read_text())
                 database = Path(manifest.get('pipeline_database') or database)
             if _active_tasks(database):
-                raise InstallError('claimed tasks remain; let the supervisor reconcile them before switching')
+                raise RuntimeBusy('claimed tasks remain; let the supervisor reconcile them before switching')
             args._runtime_lock_held = True
             current = root/'current'
             previous = os.readlink(current) if current.is_symlink() else None
@@ -444,13 +448,23 @@ def _install(args: argparse.Namespace) -> dict[str, Any]:
     release = runtime_root / "releases" / sha
     current = runtime_root / "current"
     previous_release = os.readlink(current) if current.is_symlink() else None
+    expected = getattr(args, "expected_active", None)
+    if expected and (not previous_release or current.resolve() != runtime_root / "releases" / expected):
+        raise InstallError("active release changed during preparation")
     if not args.apply:
         return {"planned": True, "release_sha": sha, "cutover": bool(args.cutover), "activated": False}
 
     if args.skip_launchd and args.cutover:
         raise InstallError("--skip-launchd cannot be combined with --cutover")
-    _copy_release(release_root, release)
-    doctor = _doctor(release, config, args.python)
+    # A failed preflight must not leave an incomplete releases/<sha> blocking
+    # all subsequent attempts to deploy the same reviewed revision.
+    release.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=release.parent) as staging:
+        candidate = release if release.exists() else Path(staging) / sha
+        _copy_release(release_root, candidate)
+        doctor = _doctor(candidate, config, args.python)
+        if candidate != release:
+            candidate.rename(release)
     # Both maintenance and legacy scheduler gates remain held through activation.
     if not getattr(args, '_runtime_lock_held', False) and not _runtime_lock_available(runtime_root, create=True):
         raise InstallError("unified pipeline became active during pre-activation checks")
@@ -574,6 +588,7 @@ def _parser() -> argparse.ArgumentParser:
 
     install = commands.add_parser("install", help="Copy and activate a clean detached release after doctor passes.")
     install.add_argument("--release-root", required=True)
+    install.add_argument("--expected-active", help="Check the previous release under the installation locks.")
     install.add_argument("--runtime-root", required=True)
     install.add_argument("--config", required=True)
     install.add_argument("--launch-agents-dir", default=str(Path.home() / "Library" / "LaunchAgents"))
@@ -605,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = _install(args) if args.command == "install" else _rollback(args)
     except InstallError as exc:
         print(f"install-pipeline-runtime: {exc}", file=sys.stderr)
-        return 2
+        return os.EX_TEMPFAIL if isinstance(exc, RuntimeBusy) else 2
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0
 

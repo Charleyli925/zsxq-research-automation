@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Guarded local branch, verification, and Draft-PR workflow.
 
-The script automates repeatable Git mechanics while retaining two human gates:
-PR review/merge and release deployment.  It never stages every file blindly;
+The script automates repeatable Git mechanics and preserves human review and
+merge approval. Only finish-merge can deploy an already merged PR.
 ``publish`` requires an explicit, exact file list.
 """
 
@@ -16,6 +16,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Sequence
 
@@ -25,6 +27,8 @@ class WorkflowError(RuntimeError):
 
 
 BRANCH_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
+PRODUCTION_REPO = "Charleyli925/zsxq-research-automation"
+PIPELINE_CONFIG = Path.home() / ".config/zsxq-research-automation/pipeline.toml"
 
 
 def run_command(
@@ -266,6 +270,11 @@ def begin(args: argparse.Namespace, repo: Path) -> None:
     base = default_branch(repo, args.base)
     desired_branch = f"codex/{ensure_slug(args.slug)}"
     git(repo, "fetch", "origin", "--prune")
+    if PIPELINE_CONFIG.is_file() and base == "main":
+        try:
+            show_release(repo, PIPELINE_CONFIG)
+        except (WorkflowError, OSError, ValueError, KeyError) as exc:
+            print(f"WARNING: could not verify production ({exc}). No deployment attempted.", file=sys.stderr)
     branch = current_branch(repo)
     if branch == desired_branch:
         print(f"Already on {desired_branch}; continuing this feature branch.")
@@ -279,16 +288,135 @@ def begin(args: argparse.Namespace, repo: Path) -> None:
     print(f"Created {desired_branch} from the latest origin/{base}.")
 
 
-def sync_main(args: argparse.Namespace, repo: Path) -> None:
+def sync_main(args: argparse.Namespace, repo: Path, *, expected: str | None = None) -> None:
     require_clean_worktree(repo)
     base = default_branch(repo, args.base)
     git(repo, "fetch", "origin", "--prune")
+    target = git_output(repo, "rev-parse", f"origin/{base}")
+    if expected and target != expected:
+        raise WorkflowError("origin/main has moved beyond the requested merge; review the new tip")
     if current_branch(repo) != base:
         git(repo, "switch", base)
-    git(repo, "pull", "--ff-only", "origin", base)
-    if git_output(repo, "rev-parse", "HEAD") != git_output(repo, "rev-parse", f"origin/{base}"):
+    git(repo, "merge", "--ff-only", target)
+    if git_output(repo, "rev-parse", "HEAD") != target:
         raise WorkflowError(f"local {base} is not identical to origin/{base} after fast-forward sync")
     print(f"Local {base} is clean and current with origin/{base}.")
+
+
+def runtime_root(config: Path) -> Path:
+    root = Path(tomllib.loads(config.read_text())["runtime"]["root"]).expanduser()
+    if not root.is_absolute():
+        raise WorkflowError("runtime.root must be absolute")
+    return root.resolve(strict=True)
+
+
+def active_release(root: Path) -> dict:
+    manifest = json.loads((root / "deployment-manifest.json").read_bytes())
+    sha = manifest["release_sha"]
+    if not re.fullmatch("[0-9a-f]{40}", sha) or (root / "current").resolve(strict=True) != root / "releases" / sha:
+        raise WorkflowError("production manifest and current disagree; check for a manual rollback")
+    return manifest
+
+
+def show_release(repo: Path, config: Path) -> None:
+    active = active_release(runtime_root(config))["release_sha"]
+    main = git_output(repo, "rev-parse", "origin/main")
+    print(f"origin/main={main} production={active}")
+    if active != main:
+        print("WARNING: production differs from origin/main. Check the approved PR and any release hold.", file=sys.stderr)
+
+
+def github(path: str) -> dict:
+    result = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", f"repos/{PRODUCTION_REPO}/{path}"],
+        text=True, capture_output=True, timeout=60,
+    )
+    if result.returncode:
+        raise WorkflowError("GitHub lookup failed; check connectivity and gh authentication")
+    return json.loads(result.stdout)
+
+
+def wait_for_retry(reason: str, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WorkflowError(f"timed out waiting for {reason}; resume with the same finish-merge command")
+    print(f"Waiting for {reason}...", flush=True)
+    time.sleep(min(15, remaining))
+
+
+def wait_for_ci(sha: str, deadline: float) -> None:
+    while True:
+        runs = github(f"actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=1")["workflow_runs"]
+        if runs and runs[0]["status"] == "completed":
+            run = runs[0]
+            if (run["head_sha"], run["head_branch"], run["event"], run["conclusion"]) != (sha, "main", "push", "success"):
+                raise WorkflowError("main CI did not pass for the requested merge")
+            return
+        wait_for_retry("main CI", deadline)
+
+
+def verify_scheduler(root: Path, config: Path, python: str) -> None:
+    job = subprocess.run(
+        ["launchctl", "print", f"gui/{os.getuid()}/com.zsxq-research-automation.pipeline"],
+        capture_output=True, text=True, timeout=15,
+    )
+    lines = [line.strip() for line in job.stdout.splitlines()]
+    expected = [python, str(root / "current/scripts/run_zsxq_pipeline.py"), "tick", "--config", str(config)]
+    if job.returncode or not any(lines[i:i + len(expected)] == expected for i, line in enumerate(lines) if line == python):
+        raise WorkflowError("pipeline LaunchAgent is missing or points to a different command")
+    last_exit = next((line.split(" = ", 1)[1] for line in lines if line.startswith("last exit code = ")), "")
+    if "run interval = 300 seconds" not in lines or last_exit not in {"0", "(never exited)"}:
+        raise WorkflowError("check the pipeline LaunchAgent schedule and last exit status")
+    print(f"Pipeline LaunchAgent loaded, last exit {last_exit}.")
+
+
+def finish_merge(args: argparse.Namespace, repo: Path) -> None:
+    if args.pr < 1 or default_branch(repo, args.base) != "main" or repository_name(repo) != PRODUCTION_REPO:
+        raise WorkflowError("finish-merge requires a positive PR number and the production main branch")
+    pr = github(f"pulls/{args.pr}")
+    if (not pr.get("merged_at") or pr["number"] != args.pr or pr["base"]["ref"] != "main"
+            or pr["base"]["repo"]["full_name"] != PRODUCTION_REPO):
+        raise WorkflowError("the requested PR has not been merged into this repository's main branch")
+    sha = pr["merge_commit_sha"]
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise WorkflowError("invalid PR merge revision")
+    sync_main(args, repo, expected=sha)
+    config = args.config.expanduser().resolve(strict=True)
+    root = runtime_root(config)
+    manifest = active_release(root)
+    old, python = manifest["release_sha"], manifest["python"]
+    if not is_ancestor(repo, old, sha):
+        raise WorkflowError("production cannot fast-forward to the requested merge")
+    deadline = time.monotonic() + args.wait_seconds
+    wait_for_ci(sha, deadline)
+    if old != sha:
+        # Install only tracked bytes from the approved commit, including when
+        # the developer checkout contains ignored machine-specific files.
+        with tempfile.TemporaryDirectory(prefix="finish-merge-") as temporary:
+            path = Path(temporary).resolve() / "checkout"
+            git(repo, "clone", "--quiet", "--no-local", "--no-checkout", "--single-branch",
+                "--branch", "main", str(repo), str(path))
+            git(path, "checkout", "--quiet", "--detach", sha)
+            while True:
+                if github("git/ref/heads/main")["object"]["sha"] != sha:
+                    raise WorkflowError("main changed during the release; refusing to install an older revision")
+                result = subprocess.run(
+                    [python, "deploy/install_pipeline_runtime.py", "install", "--apply",
+                     "--release-root", str(path), "--runtime-root", str(root), "--config", str(config),
+                     "--expected-active", old],
+                    cwd=path, text=True, capture_output=True,
+                    env={**os.environ, "PATH": f"/opt/homebrew/bin:/usr/local/bin:{Path(python).parent}:/usr/bin:/bin:/usr/sbin:/sbin"},
+                )
+                if result.returncode == os.EX_TEMPFAIL:
+                    wait_for_retry("active pipeline workers", deadline)
+                    continue
+                if result.returncode or not json.loads(result.stdout)["activated"]:
+                    raise WorkflowError(f"release installer failed: {result.stderr.strip()}")
+                break
+    if active_release(root)["release_sha"] != sha:
+        raise WorkflowError("production does not match the approved merge")
+    verify_scheduler(root, config, python)
+    print(f"Verified production for merged PR #{args.pr} at {sha}.")
 
 
 def publish(args: argparse.Namespace, repo: Path) -> None:
@@ -390,6 +518,12 @@ def build_parser() -> argparse.ArgumentParser:
     begin_parser.add_argument("--slug", required=True, help="feature slug; branch becomes codex/<slug>")
 
     subparsers.add_parser("sync-main", help="fast-forward the local base branch after an approved merge")
+    status = subparsers.add_parser("release-status", help="compare origin/main with production without deploying")
+    status.add_argument("--config", type=Path, default=PIPELINE_CONFIG)
+    finish = subparsers.add_parser("finish-merge", help="sync, deploy and verify an already merged PR")
+    finish.add_argument("--pr", type=int, required=True)
+    finish.add_argument("--config", type=Path, default=PIPELINE_CONFIG)
+    finish.add_argument("--wait-seconds", type=int, default=1800, help="foreground wait budget for CI and idle workers")
 
     publish_parser = subparsers.add_parser("publish", help="verify, exactly stage, commit, push, and open a Draft PR")
     publish_parser.add_argument("--title", required=True, help="commit and PR title")
@@ -418,9 +552,16 @@ def main() -> int:
             begin(args, repo)
         elif args.command == "sync-main":
             sync_main(args, repo)
+        elif args.command == "release-status":
+            git(repo, "fetch", "origin", "--prune")
+            show_release(repo, args.config.expanduser())
+        elif args.command == "finish-merge":
+            finish_merge(args, repo)
         else:
             publish(args, repo)
-    except WorkflowError as exc:
+    except (WorkflowError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+        if args.command == "finish-merge":
+            print("Production deployment unverified. Check the active SHA before resuming.", file=sys.stderr)
         print(f"git_workflow: {exc}", file=sys.stderr)
         return 2
     return 0

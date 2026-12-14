@@ -1,5 +1,9 @@
 # Unified runtime deployment
 
+For an approved merge run `python3 scripts/git_workflow.py finish-merge --pr <number>`
+from the repository root on the production Mac. See [deployment](../docs/deployment.md)
+for verification, resuming a release and initial installation.
+
 Use `install_pipeline_runtime.py` from a clean detached release checkout. The
 new template at `launchd/zsxq-pipeline.plist.template` is the only scheduler
 installed by the unified runtime: `RunAtLoad=true`, `StartInterval=300`, no

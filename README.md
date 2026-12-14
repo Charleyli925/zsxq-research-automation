@@ -44,9 +44,10 @@ attachment downloads, prepare, publish, projections and notifications into
 fenced tasks; see [the runtime contract](docs/durable-task-runtime.md) and
 [production-copy rehearsal](docs/recovery-rehearsal-2026-11-17.md).
 
-Merging code does not install it. Production activation needs a separate
-explicit release decision and idle check; the repository no longer ships a
-second scheduler or legacy task wrapper.
+After an approved merge, run `python scripts/git_workflow.py finish-merge --pr <number>`
+on the production Mac. This [one-time deployment](docs/deployment.md) waits for
+main CI and idle workers, then verifies the active revision and scheduler.
+The pipeline has no background GitHub checks.
 
 ## Research evidence discovery
 
@@ -90,8 +91,7 @@ with `mode=ro` and `query_only=ON`, never import these writer helpers or invoke
 schema initialization/reconciliation. FTS is candidate discovery, not evidence:
 returned paragraphs must be read and authorized from their current source.
 
-Before activation: review/merge the Draft PR, choose a release explicitly, check
-the runtime is idle, deploy that SHA, then let reconciliation complete.
+Review and merge the PR, verify the active SHA, then let reconciliation complete.
 Monitor source statuses and waiting time; a recent report date alone is not a
 coverage check. Validation on database copies does not change production indexes.
 
