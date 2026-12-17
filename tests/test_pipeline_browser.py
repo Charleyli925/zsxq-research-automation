@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -311,7 +313,8 @@ def test_headed_cft_launches_as_a_background_macos_window(tmp_path, monkeypatch)
     assert "--remote-debugging-port=9223" in command
     assert f"--user-data-dir={tmp_path / 'profile'}" in command
     assert "--headless=new" not in command
-    assert command[-1] == options.start_url
+    assert "--no-startup-window" in command
+    assert options.start_url not in command
 
 
 def test_headless_cft_keeps_direct_background_only_launch(tmp_path, monkeypatch):
@@ -328,3 +331,107 @@ def test_headless_cft_keeps_direct_background_only_launch(tmp_path, monkeypatch)
 
     assert commands[0][0] == str(executable)
     assert "--headless=new" in commands[0]
+
+
+class BackgroundBrowser(FakeManager):
+    """Simulate an operator opening a tab during a background connection."""
+
+    def __init__(self, urls, *, timeout=False):
+        super().__init__(FakePage())
+        self.pages = [SimpleNamespace(url=url) for url in urls]
+        self.contexts = [self]
+        self.calls = []
+        self.timeout = timeout
+        self.detached = False
+
+    def connect_over_cdp(self, *args, **kwargs):
+        return self
+
+    def new_browser_cdp_session(self):
+        return self
+
+    def detach(self):
+        self.detached = True
+
+    @contextmanager
+    def expect_page(self, predicate, *, timeout):
+        assert timeout == 45_000
+        assert not predicate(SimpleNamespace(url="about:blank"))
+        yield SimpleNamespace(value=self.page)
+        assert predicate(self.page)
+        if self.timeout:
+            raise RuntimeError("page event timeout")
+
+    def send(self, method, params=None):
+        self.calls.append((method, params))
+        if method == "Target.createTarget":
+            assert params["background"] is True and params["focus"] is False
+            self.page.url = params["url"]
+            return {"targetId": "worker" if "#zsxq-" in self.page.url else "keepalive"}
+        if method == "Target.getTargets":
+            return {"targetInfos": [
+                {"type": "page", "targetId": key} for key in ("keepalive", "worker", "restored", "other-tab")
+            ]}
+        if method == "Browser.getWindowForTarget":
+            restored = params["targetId"] in ("restored", "other-tab")
+            return {"windowId": 2 if restored else 1, "bounds": {"windowState": "normal" if restored else "minimized"}}
+        assert method in ("Browser.setWindowBounds", "Target.closeTarget")
+        return {}
+
+
+def background_session(tmp_path, monkeypatch, browsers, *, cold=False):
+    options = CftLaunchOptions(
+        executable_path=tmp_path / "cft",
+        user_data_dir=tmp_path / "profile",
+        start_url="https://wx.zsxq.com/group/fixture",
+        headless=False,
+    )
+    managers = iter(browsers)
+    session = BrowserSession(
+        "http://127.0.0.1:9223",
+        cft_launch_options=options,
+        playwright_factory=lambda: next(managers),
+        retry_delay_seconds=0,
+    )
+    readiness = iter([False, True] if cold else [True, True])
+    monkeypatch.setattr(session, "_cdp_ready", lambda: next(readiness))
+    monkeypatch.setattr(session, "_launch_cft", lambda: None if cold else pytest.fail("unexpected launch"))
+    monkeypatch.setattr(session, "_http_json", lambda _: [])
+    monkeypatch.setattr(session, "_http_put", lambda url: pytest.fail(f"unexpected HTTP request: {url}"))
+    return session
+
+
+def test_background_cold_start_minimizes_new_and_restored_windows_once(tmp_path, monkeypatch):
+    browser = BackgroundBrowser([])
+    with background_session(tmp_path, monkeypatch, [browser], cold=True) as session:
+        assert session.page is browser.page
+    assert browser.calls[0] == ("Target.createTarget", {
+        "background": True, "focus": False, "url": "https://wx.zsxq.com/group/fixture",
+        "newWindow": True, "windowState": "minimized",
+    })
+    assert [params for method, params in browser.calls if method == "Browser.setWindowBounds"] == [
+        {"windowId": 2, "bounds": {"windowState": "minimized"}}
+    ]
+    assert browser.page.closed and browser.detached
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_existing_window_state_is_preserved_even_when_adding_keepalive(tmp_path, monkeypatch, matching):
+    url = "https://wx.zsxq.com/group/fixture" if matching else "https://example.com/"
+    browser = BackgroundBrowser([url])
+    with background_session(tmp_path, monkeypatch, [browser]) as session:
+        assert session.page.url.startswith("about:blank#zsxq-")
+    assert len(browser.calls) == (1 if matching else 2)
+    for method, params in browser.calls:
+        assert method == "Target.createTarget"
+        assert set(params) == {"url", "background", "focus"}
+
+
+def test_background_retry_cleans_only_its_own_target_and_never_activates_a_tab(tmp_path, monkeypatch):
+    first = BackgroundBrowser(["about:blank"], timeout=True)
+    second = BackgroundBrowser(["about:blank"])
+    with background_session(tmp_path, monkeypatch, [first, second]) as session:
+        assert session.page is second.page
+    assert first.calls[-1] == ("Target.closeTarget", {"targetId": "worker"})
+    assert first.detached and second.detached and first.exited and second.exited
+    assert all(method == "Target.createTarget" for method, _ in second.calls)
