@@ -19,6 +19,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -131,6 +133,7 @@ class BrowserSession:
         self.owned_page_limit = int(owned_page_limit)
         self.retry_delay_seconds = float(retry_delay_seconds)
         self._sleep = sleep
+        self._cold_start = False
         self._manager: Any | None = None
         self._browser: Any | None = None
         self._page: Any | None = None
@@ -191,7 +194,67 @@ class BrowserSession:
         contexts = list(getattr(self._browser, "contexts", []) or [])
         if not contexts:
             raise BrowserSessionError("blocked_browser_cdp_unresponsive", "dedicated browser has no persistent context")
-        self._page = contexts[0].new_page()
+        context = contexts[0]
+        if self._background_window:
+            cdp = self._browser.new_browser_cdp_session()
+            try:
+                self._page = self._new_background_page(context, cdp)
+                if self._cold_start:
+                    # macOS can also restore windows from the previous session.
+                    # Never resize or minimize on subsequent connections.
+                    self._cold_start = False
+                    self._minimize_startup_windows(cdp)
+            finally:
+                with suppress(PlaywrightError):
+                    cdp.detach()
+        else:
+            self._page = context.new_page()
+
+    @property
+    def _background_window(self) -> bool:
+        options = self.cft_launch_options
+        return bool(options and options.background and not options.headless)
+
+    @staticmethod
+    def _minimize_startup_windows(cdp: Any) -> None:
+        seen = set()
+        for target in cdp.send("Target.getTargets")["targetInfos"]:
+            if target["type"] != "page":
+                continue
+            # A restored tab can disappear while Chrome is starting.
+            with suppress(PlaywrightError):
+                window = cdp.send("Browser.getWindowForTarget", {"targetId": target["targetId"]})
+                window_id = window["windowId"]
+                if window_id not in seen and window["bounds"]["windowState"] == "normal":
+                    cdp.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "minimized"}})
+                seen.add(window_id)
+
+    def _new_background_page(self, context: Any, cdp: Any) -> Any:
+        """Create a minimized first window and leave existing windows untouched."""
+        options = self.cft_launch_options
+        assert options is not None
+        pages = context.pages
+        background = {"background": True, "focus": False}
+        if not pages or (options.start_url and not any(p.url.startswith(options.start_url) for p in pages)):
+            # Keep a tab for manual login even after the work tab closes.
+            keepalive = {**background, "url": options.start_url or "about:blank"}
+            if not pages:
+                keepalive.update(newWindow=True, windowState="minimized")
+            cdp.send("Target.createTarget", keepalive)
+
+        # context.new_page() activates the tab. Match only our unique blank
+        # page so a concurrent manual tab can never become the worker page.
+        marker = f"about:blank#zsxq-{uuid.uuid4().hex}"
+        target_id = None
+        try:
+            with context.expect_page(lambda page: page.url == marker, timeout=self.connect_timeout_ms) as event:
+                target_id = cdp.send("Target.createTarget", {**background, "url": marker})["targetId"]
+            return event.value
+        except Exception:
+            if target_id:
+                with suppress(PlaywrightError):
+                    cdp.send("Target.closeTarget", {"targetId": target_id})
+            raise
 
     def _endpoint_base(self) -> tuple[str, int]:
         parsed = urllib.parse.urlparse(self.cdp_endpoint)
@@ -366,16 +429,16 @@ class BrowserSession:
                     "--disable-component-extensions-with-background-pages",
                 ]
             )
-        if options.start_url:
+        if self._background_window and sys.platform == "darwin":
+            # Even open -g can activate the first Chrome window. Create it
+            # already minimized over CDP once the endpoint is ready.
+            chrome_arguments.append("--no-startup-window")
+        elif options.start_url:
             chrome_arguments.append(options.start_url)
         command = [str(executable), *chrome_arguments]
-        if not options.headless and options.background and sys.platform == "darwin":
+        if self._background_window and sys.platform == "darwin":
             app_bundle = next((parent for parent in executable.parents if parent.suffix == ".app"), None)
             if app_bundle is not None:
-                # ``open -g`` creates a real headed browser window without
-                # activating it.  The user can bring that existing CFT window
-                # forward from the Dock whenever login or inspection is
-                # needed, while scheduled cold starts do not steal focus.
                 command = ["/usr/bin/open", "-g", "-n", str(app_bundle), "--args", *chrome_arguments]
         log_path = Path(tempfile.gettempdir()) / "zsxq-cft-keepalive.log"
         with log_path.open("ab") as log_handle:
@@ -389,7 +452,9 @@ class BrowserSession:
 
     def _ensure_keepalive_page(self) -> None:
         options = self.cft_launch_options
-        if options is None or not options.start_url:
+        # /json/new activates the window. Headed background sessions create
+        # their keepalive via CDP after the transport connects instead.
+        if options is None or not options.start_url or self._background_window:
             return
         base, _port = self._endpoint_base()
         try:
@@ -407,6 +472,7 @@ class BrowserSession:
             return
 
     def _ensure_cft_ready(self) -> None:
+        self._cold_start = False
         if self._cdp_ready():
             self._ensure_keepalive_page()
             return
@@ -416,6 +482,7 @@ class BrowserSession:
         deadline = time.monotonic() + float(options.startup_timeout_seconds)
         while time.monotonic() < deadline:
             if self._cdp_ready():
+                self._cold_start = True
                 self._ensure_keepalive_page()
                 return
             time.sleep(0.25)

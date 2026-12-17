@@ -111,8 +111,11 @@ delete login/session data to force recovery.
 
 On macOS, an operator-accessible dedicated browser should use
 `cft_headless = false` and `cft_background = true`. A scheduler cold start then
-uses Launch Services without activating CFT, but creates a real window that can
-be selected from the Dock for login or inspection. Changing an already-running
+launches CFT without a startup window. The worker creates the first window
+minimized over CDP and opens scan, download and keepalive tabs in the background.
+Restore the window from the Dock for login or inspection. Subsequent tasks leave
+the existing window state alone, so minimize it again when finished. If a CDP
+request fails, retries use the same background path. Changing an already-running
 headless process requires an explicit idle-gated browser restart; the worker
 does not terminate a live profile merely because configuration changed.
 
